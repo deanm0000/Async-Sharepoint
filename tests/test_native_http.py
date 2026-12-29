@@ -378,11 +378,10 @@ async def test_get_items_retries_throttled_later_page(max_wait: int | None) -> N
         SharePointHandler.paginate_items = True
         SharePointHandler.failures = {("GET", "/page/items-2"): [429]}
         async with SharePointClient.from_static_token(site_url, "test-token") as client:
-            result = await client.get_items("Documents", max_wait=max_wait)
             if max_wait is None:
-                items = result
+                items = await client.get_items("Documents")
             else:
-                initial, remaining = result
+                initial, remaining = await client.get_items("Documents", max_wait=max_wait)
                 assert len(initial) == 1
                 items = initial + await remaining
             assert len(items) == 2
