@@ -39,6 +39,9 @@ You usually do not need to call `resolve()` yourself. Async methods that need re
 `SPFile.download()` and `SPFolder.ls()`, await the existing background task. Call `resolve()` when
 you need to guarantee that synchronous property access or URL generation is ready. You can also check if it's resolved with `item.resolved`
 
+Requests that receive HTTP 429, 503, or 504 are retried, including background refinement requests.
+If retries are exhausted, awaiting `resolve()` raises the HTTP error.
+
 ## Start work early with `max_wait`
 
 Sometimes receiving the first useful batch quickly matters more than receiving the complete result

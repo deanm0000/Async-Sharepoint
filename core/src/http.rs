@@ -133,6 +133,28 @@ impl ClientState {
                 stale = Some(generation);
                 continue;
             }
+            if matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            ) && attempt < MAX_RETRIES
+            {
+                let retry_after = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|seconds| *seconds >= 0.0);
+                let jitter = rand::random_range(0.0..0.5);
+                let delay = retry_after
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds + jitter).ok())
+                    .unwrap_or_else(|| {
+                        Duration::from_secs_f64((2_f64.powi(attempt as i32)).min(30.0) + jitter)
+                    });
+                tokio::time::sleep(delay).await;
+                continue;
+            }
             if status.is_client_error() || status.is_server_error() {
                 return Err(Error::Http {
                     status,
@@ -140,25 +162,7 @@ impl ClientState {
                     body: response.text().await.unwrap_or_default(),
                 });
             }
-            if !matches!(
-                status,
-                StatusCode::TOO_MANY_REQUESTS
-                    | StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::GATEWAY_TIMEOUT
-            ) || attempt == MAX_RETRIES
-            {
-                return response.error_for_status().map_err(Error::from);
-            }
-            let retry_after = response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<f64>().ok());
-            tokio::time::sleep(Duration::from_secs_f64(
-                retry_after.unwrap_or_else(|| (2_f64.powi(attempt as i32)).min(30.0))
-                    + rand::random_range(0.0..0.5),
-            ))
-            .await;
+            return response.error_for_status().map_err(Error::from);
         }
         Err(Error::Unexpected(
             "retry loop exited unexpectedly".to_owned(),

@@ -16,6 +16,9 @@ class SharePointHandler(BaseHTTPRequestHandler):
     folders: set[str] = set()
     files: set[str] = set()
     folder_add_attempts: list[str] = []
+    failures: dict[tuple[str, str], list[int]] = {}
+    failures_lock = threading.Lock()
+    paginate_items = False
 
     def log_message(self, format: str, *args: object) -> None:
         pass
@@ -25,8 +28,19 @@ class SharePointHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if status in (429, 503, 504):
+            self.send_header("Retry-After", "0")
         self.end_headers()
         self.wfile.write(body)
+
+    def fail_if_configured(self, path: str) -> bool:
+        with self.failures_lock:
+            failures = self.failures.get((self.command, path), [])
+            status = failures.pop(0) if failures else None
+        if status is not None:
+            self.send_json({"error": "configured failure"}, status=status)
+            return True
+        return False
 
     def record(self) -> tuple[str, bytes]:
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -37,6 +51,8 @@ class SharePointHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path, _ = self.record()
+        if self.fail_if_configured(path):
+            return
         if path == "/sites/team/_api/web/lists":
             self.send_json(
                 {
@@ -51,8 +67,11 @@ class SharePointHandler(BaseHTTPRequestHandler):
                 {
                     "ServerRelativeUrl": "/sites/team/Documents/report.txt",
                     "ServerRedirectedEmbedUri": (f"{self.base_url}/sites/team/Documents/report.txt?action=interactive"),
+                    "Name": "report.txt",
                 }
             )
+        elif "/GetFolderByServerRelativeUrl(" in path:
+            self.send_json({"ServerRelativeUrl": "/sites/team/Documents/Folder", "Name": "Folder"})
         elif "/GetFolderByServerRelativePath(" in path and path.endswith("/Files"):
             server_relative_url = path.split("DecodedUrl='", 1)[1].split("')", 1)[0]
             prefix = f"{server_relative_url}/"
@@ -106,18 +125,20 @@ class SharePointHandler(BaseHTTPRequestHandler):
                 }
             )
         elif "/lists/GetByTitle('Documents')/items" in path or "/lists/GetById('list-1')/items" in path:
-            self.send_json(
+            items = [
                 {
-                    "value": [
-                        {
-                            "Id": 1,
-                            "FileSystemObjectType": 1,
-                            "ServerRelativeUrl": "/sites/team/Documents/Folder",
-                        },
-                        {"Id": 2, "FileSystemObjectType": 0, "Title": "report.txt"},
-                    ]
-                }
-            )
+                    "Id": 1,
+                    "FileSystemObjectType": 1,
+                    "ServerRelativeUrl": "/sites/team/Documents/Folder",
+                },
+                {"Id": 2, "FileSystemObjectType": 0, "Title": "report.txt"},
+            ]
+            if self.paginate_items:
+                self.send_json({"value": items[:1], "odata.nextLink": f"{self.base_url}/page/items-2"})
+            else:
+                self.send_json({"value": items})
+        elif path == "/page/items-2":
+            self.send_json({"value": [{"Id": 2, "FileSystemObjectType": 0, "Title": "report.txt"}]})
         elif path.endswith("/$value"):
             body = b"report-content"
             self.send_response(200)
@@ -151,6 +172,8 @@ class SharePointHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path, body = self.record()
+        if self.fail_if_configured(path):
+            return
         if path.endswith("/GetItems"):
             view_xml = json.loads(body)["query"]["ViewXml"]
             if view_xml == "<View />":
@@ -237,6 +260,8 @@ def sharepoint_server() -> Iterator[str]:
     }
     SharePointHandler.files = {"/sites/team/Documents/report.txt"}
     SharePointHandler.folder_add_attempts = []
+    SharePointHandler.failures = {}
+    SharePointHandler.paginate_items = False
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -319,6 +344,90 @@ async def test_native_sharepoint_operations() -> None:
             assert (await client.get_current_user())["LoginName"] == "user@example.test"
             assert (await client.get_effective_permissions("/sites/team/Documents"))["High"] == "16"
             assert (await client.search("quarterly", title="Documents"))[0]["Title"] == "Quarterly report"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 503, 504])
+async def test_get_items_retries_throttled_requests_and_refines_items(status: int) -> None:
+    with sharepoint_server() as site_url:
+        list_path = "/sites/team/_api/web/lists/GetByTitle('Documents')"
+        folder_path = "/sites/team/_api/web/GetFolderByServerRelativeUrl('/sites/team/Documents/Folder')"
+        file_path = f"{list_path}/items(2)/File"
+        SharePointHandler.failures = {
+            ("GET", f"{list_path}/items"): [status],
+            ("GET", folder_path): [status],
+            ("GET", file_path): [status],
+        }
+        async with SharePointClient.from_static_token(site_url, "test-token") as client:
+            folder, file = await client.get_items("Documents")
+            await folder.resolve()
+            await file.resolve()
+            assert folder.Name == "Folder"
+            assert file.Name == "report.txt"
+            assert file.ServerRelativeUrl == "/sites/team/Documents/report.txt"
+        paths = [unquote(urlsplit(path).path) for _, path, _ in SharePointHandler.requests]
+        assert paths.count(f"{list_path}/items") == 2
+        assert paths.count(folder_path) == 2
+        assert paths.count(file_path) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_wait", [None, -1])
+async def test_get_items_retries_throttled_later_page(max_wait: int | None) -> None:
+    with sharepoint_server() as site_url:
+        SharePointHandler.paginate_items = True
+        SharePointHandler.failures = {("GET", "/page/items-2"): [429]}
+        async with SharePointClient.from_static_token(site_url, "test-token") as client:
+            result = await client.get_items("Documents", max_wait=max_wait)
+            if max_wait is None:
+                items = result
+            else:
+                initial, remaining = result
+                assert len(initial) == 1
+                items = initial + await remaining
+            assert len(items) == 2
+            await items[1].resolve()
+            assert items[1].Name == "report.txt"
+        assert sum(unquote(urlsplit(url).path) == "/page/items-2" for _, url, _ in SharePointHandler.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_get_items_retries_caml_post_with_its_body() -> None:
+    with sharepoint_server() as site_url:
+        path = "/sites/team/_api/web/lists/GetByTitle('Documents')/GetItems"
+        SharePointHandler.failures = {("POST", path): [429]}
+        async with SharePointClient.from_static_token(site_url, "test-token") as client:
+            assert await client.get_items("Documents", caml="<View />") == []
+        requests = [
+            (method, body) for method, url, body in SharePointHandler.requests if unquote(urlsplit(url).path) == path
+        ]
+        assert len(requests) == 2
+        assert requests[0] == requests[1]
+        assert json.loads(requests[0][1])["query"]["ViewXml"] == "<View />"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "attempts"), [(429, 7), (404, 1)])
+async def test_get_items_reports_http_errors(status: int, attempts: int) -> None:
+    with sharepoint_server() as site_url:
+        path = "/sites/team/_api/web/lists/GetByTitle('Documents')/items"
+        SharePointHandler.failures = {("GET", path): [status] * attempts}
+        async with SharePointClient.from_static_token(site_url, "test-token") as client:
+            with pytest.raises(RuntimeError, match=f"{status}.*configured failure"):
+                await client.get_items("Documents")
+        assert sum(unquote(urlsplit(url).path) == path for _, url, _ in SharePointHandler.requests) == attempts
+
+
+@pytest.mark.asyncio
+async def test_item_resolution_reports_exhausted_retries() -> None:
+    with sharepoint_server() as site_url:
+        path = "/sites/team/_api/web/lists/GetByTitle('Documents')/items(2)/File"
+        SharePointHandler.failures = {("GET", path): [429] * 7}
+        async with SharePointClient.from_static_token(site_url, "test-token") as client:
+            _, file = await client.get_items("Documents")
+            with pytest.raises(RuntimeError, match="429.*configured failure"):
+                await file.resolve()
+        assert sum(unquote(urlsplit(url).path) == path for _, url, _ in SharePointHandler.requests) == 7
 
 
 @pytest.mark.asyncio
